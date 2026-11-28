@@ -96,6 +96,7 @@ import {
   decideApplication,
   getOwnProviderApplication,
   listPendingApplications,
+  setApplicationAdminNote,
   updateOwnProviderApplication,
 } from "./services/providerApplications.js";
 import {
@@ -2448,6 +2449,35 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
   });
 
+  /** Admin-only note on a pending application. Body `{ note }`; an empty
+   * or null note clears it. Non-admins get `requireAdmin`'s `404 NOT_ADMIN`
+   * and never see a note. */
+  app.put("/admin/applications/:id/note", requirePactlyAuth, requireAdmin, async (c) => {
+    const id = c.req.param("id");
+    if (!id) {
+      return c.json({ code: "invalid_request", message: "application id is required." }, 400);
+    }
+    const body = await c.req.json().catch(() => undefined);
+    if (!body || typeof body !== "object" || !("note" in body)) {
+      return c.json({ code: "invalid_request", message: "note is required (use an empty string or null to clear it)." }, 400);
+    }
+    try {
+      const application = await setApplicationAdminNote(db, id, (body as { note: unknown }).note);
+      return c.json({ application });
+    } catch (error) {
+      if (error instanceof ProviderApplicationNotFoundError) {
+        return c.json({ code: "APPLICATION_NOT_FOUND", message: error.message }, 404);
+      }
+      if (error instanceof ProviderApplicationDecidedError) {
+        return c.json({ code: "APPLICATION_DECIDED", message: error.message }, 409);
+      }
+      if (error instanceof InvalidProviderApplicationError) {
+        return c.json({ code: "INVALID_NOTE", message: error.message, details: error.details }, 400);
+      }
+      throw error;
+    }
+  });
+
   // ---------------------------------------------------------------------
   // Admin suspension: an approved shop can be taken out of discovery with
   // a reason and put back again. A pending application cannot be suspended
@@ -2629,32 +2659,6 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       }
       if (error instanceof BookingEscrowStateError) {
         return c.json({ code: "BOOKING_STATE", message: error.message }, 409);
-      }
-      throw error;
-    }
-  });
-
-  // ---------------------------------------------------------------------
-  // Saved shops: a client's personal list of shops they want to book again.
-  // ---------------------------------------------------------------------
-
-  /** A signed-in client saves an approved shop. Idempotent. */
-  app.post("/providers/:id/save", requirePactlyAuth, async (c) => {
-    const providerProfileId = c.req.param("id");
-    if (!providerProfileId) {
-      return c.json({ code: "invalid_request", message: "provider id is required." }, 400);
-    }
-
-    try {
-      const now = Math.floor(Date.now() / 1000);
-      const result = await saveShop(db, c.get("walletAddress"), providerProfileId, now);
-      return c.json(result, 201);
-    } catch (error) {
-      if (error instanceof SavedShopNotFoundError) {
-        return c.json({ code: "SHOP_NOT_FOUND", message: error.message }, 404);
-      }
-      if (error instanceof ShopNotApprovedError) {
-        return c.json({ code: "SHOP_NOT_APPROVED", message: error.message }, 409);
       }
       throw error;
     }

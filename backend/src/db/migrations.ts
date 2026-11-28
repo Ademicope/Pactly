@@ -528,6 +528,11 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "provider_profiles", "buffer_minutes")) {
     sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN buffer_minutes INTEGER NOT NULL DEFAULT 0`);
   }
+  // Admin-only note on a provider application -- nullable, never shown to
+  // the applicant.
+  if (!hasColumn(sqlite, "provider_applications", "admin_note")) {
+    sqlite.exec(`ALTER TABLE provider_applications ADD COLUMN admin_note TEXT`);
+  }
   if (!hasColumn(sqlite, "bookings", "verified_session_counted_at")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN verified_session_counted_at INTEGER`);
   }
