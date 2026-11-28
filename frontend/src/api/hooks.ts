@@ -86,6 +86,7 @@ function buildProvidersPath(filters: DiscoverFiltersParams): string {
   if (filters.maxPrice !== undefined) params.set("maxPrice", filters.maxPrice);
   if (filters.maxDepositBps !== undefined) params.set("maxDepositBps", String(filters.maxDepositBps));
   if (filters.when) params.set("when", filters.when);
+  if (filters.sort) params.set("sort", filters.sort);
   const query = params.toString();
   return query ? `/providers?${query}` : "/providers";
 }
@@ -118,12 +119,12 @@ export function useProviderSuggestions(query: string) {
   });
 }
 
-/** The public `GET /providers/:id` view -- no auth, no retry on a 404
+/** The public `GET /providers/:id` view -- optional auth, no retry on a 404
  * (an unapproved/unknown id will not become approved by retrying). */
-export function usePublicProviderProfile(id: string | undefined) {
+export function usePublicProviderProfile(id: string | undefined, token?: string) {
   return useQuery({
-    queryKey: ["providers", id],
-    queryFn: () => apiGet<ProviderProfile>(`/providers/${id}`),
+    queryKey: ["providers", id, token],
+    queryFn: () => apiGet<ProviderProfile>(`/providers/${id}`, token),
     enabled: Boolean(id),
     retry: false,
   });
@@ -239,11 +240,12 @@ export function useUpdateProviderAvailability(session: Session | undefined) {
 export function closeProviderDate(
   date: string,
   session: Session,
+  endDate: string = date,
   tzOffsetMinutes = new Date().getTimezoneOffset(),
 ): Promise<CloseProviderDateResponse> {
   return apiPost<CloseProviderDateResponse>(
     "/me/provider/availability/close-date",
-    { date, tzOffsetMinutes },
+    { date, endDate, tzOffsetMinutes },
     session.token,
   );
 }
@@ -304,6 +306,11 @@ export function fundDeposit(bookingId: string, session: Session, assertionToken?
  * known before the client taps anything. */
 export function getBooking(bookingId: string, session: Session): Promise<BookingView> {
   return apiGet<BookingView>(`/bookings/${bookingId}`, session.token);
+}
+
+/** Runs one chain reconcile for this booking and returns its updated view. */
+export function reconcileBooking(bookingId: string, session: Session): Promise<BookingView> {
+  return apiPost<BookingView>(`/bookings/${bookingId}/reconcile`, {}, session.token);
 }
 
 export function submitSignedTransaction(bookingId: string, signedXdr: string, session: Session): Promise<SubmitResponse> {
@@ -564,6 +571,22 @@ export function correctInPersonBalance(
 }
 
 // ---------------------------------------------------------------------------
+// Issue #77: shop late note on a locked booking.
+// ---------------------------------------------------------------------------
+
+export interface LateNoteResponse {
+  lateNote: string | null;
+}
+
+export function getLateNote(bookingId: string, session: Session): Promise<LateNoteResponse> {
+  return apiGet<LateNoteResponse>(`/bookings/${bookingId}/late-note`, session.token);
+}
+
+export function setLateNote(bookingId: string, lateNote: string | null, session: Session): Promise<{ ok: true }> {
+  return apiPost<{ ok: true }>(`/bookings/${bookingId}/late-note`, { lateNote }, session.token);
+}
+
+// ---------------------------------------------------------------------------
 // Story 2.4: local-currency deposit. Imperative like lock/fund -- each
 // step waits on a wallet signature, so these are plain async functions.
 // ---------------------------------------------------------------------------
@@ -717,6 +740,15 @@ export function decideProviderApplication(
   reason?: string,
 ): Promise<{ application: AdminProviderApplication }> {
   return apiPost<{ application: AdminProviderApplication }>(`/admin/applications/${id}/decide`, { outcome, reason }, session.token);
+}
+
+/** Sets the admin-only note on a pending application; an empty note clears it. */
+export function saveProviderApplicationNote(
+  id: string,
+  note: string,
+  session: Session,
+): Promise<{ application: AdminProviderApplication }> {
+  return apiPut<{ application: AdminProviderApplication }>(`/admin/applications/${id}/note`, { note }, session.token);
 }
 
 // ---------------------------------------------------------------------------

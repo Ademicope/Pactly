@@ -1,28 +1,28 @@
 /**
- * Closing a whole date (this issue's own slice of availability): a shop
- * that will not work on a given day must not leave a client's unpaid hold
- * sitting on that day's slot until its ten-minute clock runs out.
- *
- * A single day off must not mean deleting that day's slots and rebuilding
- * them next week, so a closure hides a *calendar date*; the slot rows stay
- * exactly where they are and reopening the date reveals them again. Nothing
- * here touches bookings: a date holding a locked booking is refused outright
- * (with the booking's id, so the panel can name it) rather than silently
- * cancelling anyone's appointment.
- *
- * No SQL lives here -- the two writes are `db/bookings.ts`'s
- * `releaseUnpaidHoldsForProviderDate` and `db/availabilitySlots.ts`'s
- * `closeSlotsInRange`.
+ * Availability services:
+ * - Weekly recurring availability validation (Issue #52)
+ * - Break windows inside a day's hours (Issue #65)
+ * - One-off date closures as an overlay on repeating patterns
+ * - Appointment buffer gaps between bookings
+ * - Rescheduling locked bookings and provider date closure window
  */
 import { and, eq } from "drizzle-orm";
 
+import type { Db } from "../db/client.js";
 import { availabilitySlots, bookings } from "../db/schema.js";
 import {
+  closeSlotsInRange,
+  getSlotById,
+  getSlotByProviderAndStart,
   listEarliestFutureSlotsByProvider,
   listOpenFutureSlots,
   listOpenSlotsInRange,
   type ListFutureSlotsOptions,
 } from "../db/availabilitySlots.js";
+import {
+  releaseUnpaidHoldsForProviderDate,
+  rescheduleBookingSlot,
+} from "../db/bookings.js";
 import {
   isValidClosedDate,
   insertClosedDate,
@@ -31,9 +31,6 @@ import {
   listClosedDates,
   listLockedBookingsOnDate,
 } from "../db/closedDates.js";
-import { closeSlotsInRange, getSlotByProviderAndStart } from "../db/availabilitySlots.js";
-import { releaseUnpaidHoldsForProviderDate, rescheduleBookingSlot } from "../db/bookings.js";
-import type { Db } from "../db/client.js";
 import { getProviderProfileById, getProviderProfileByWallet } from "../db/providerProfiles.js";
 import {
   BookingEscrowStateError,
@@ -45,402 +42,17 @@ import {
 import { NotAProviderError } from "./profile.js";
 import { zonedClock } from "./timezone.js";
 
-const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
-const DAY_SECONDS = 24 * 60 * 60;
-/** `Date#getTimezoneOffset`'s own documented range, in minutes. */
-const MIN_TZ_OFFSET_MINUTES = -14 * 60;
-const MAX_TZ_OFFSET_MINUTES = 14 * 60;
+export { NotAProviderError };
 
-/** A locked booking can only move while its own free-cancellation window
- * (the existing `cancel_deadline`) is still open. */
-export class BookingOutsideCancellationWindowError extends Error {
-  constructor(message = "This booking is past its free-cancellation window and can no longer move.") {
-    super(message);
-    this.name = "BookingOutsideCancellationWindowError";
-  }
-}
-
-export class InvalidCloseDateError extends Error {
-  readonly details: Record<string, string>;
-  constructor(details: Record<string, string>) {
-    super("Pick a valid date to close.");
-    this.name = "InvalidCloseDateError";
-    this.details = details;
-  }
-}
-
-export interface CloseProviderDateInput {
-  /** Local calendar date, `YYYY-MM-DD`. */
-  date: string;
-  /** `new Date().getTimezoneOffset()` from the caller's browser -- the same
-   * signed-minutes convention `POST /bookings/hold` already uses. Omitted
-   * means UTC. */
-  tzOffsetMinutes?: number;
-}
-
-export interface CloseProviderDateView {
-  date: string;
-  /** UTC epoch seconds of the local day's start/end, echoed so a caller can
-   * check exactly which window was closed. */
-  rangeStart: number;
-  rangeEnd: number;
-  releasedHoldCount: number;
-  releasedBookingIds: string[];
-  /** Future open slots removed from this date's availability. */
-  closedSlotCount: number;
-  /** Funded bookings left alone -- the shop resolves these from Bookings. */
-  needsResolution: Array<{ bookingId: string; slotStartsAt: number }>;
-}
-
-/**
- * Turns a local `YYYY-MM-DD` plus the browser's offset into the UTC epoch
- * window`[start, end)`. Offset sign matches `getTimezoneOffset`: it is UTC
- * minus local, so local midnight is `Date.UTC(...) + offset * 60_000`.
- * Throws {@link InvalidCloseDateError} for a malformed or impossible date,
- * or a non-integer/out-of-range offset -- never a raw `Date` NaN.
- */
-export function localDateRange(
-  date: string,
-  tzOffsetMinutes = 0,
-): { rangeStart: number; rangeEnd: number } {
-  const match = DATE_PATTERN.exec(date);
-  if (!match) {
-    throw new InvalidCloseDateError({ date: "Use a calendar date in YYYY-MM-DD form." });
-  }
-  if (
-    !Number.isInteger(tzOffsetMinutes) ||
-    tzOffsetMinutes < MIN_TZ_OFFSET_MINUTES ||
-    tzOffsetMinutes > MAX_TZ_OFFSET_MINUTES
-  ) {
-    throw new InvalidCloseDateError({ tzOffsetMinutes: "Timezone offset must be whole minutes between -840 and 840." });
-  }
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const utcMidnight = Date.UTC(year, month - 1, day);
-  const check = new Date(utcMidnight);
-  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
-    throw new InvalidCloseDateError({ date: "That date does not exist." });
-  }
-  const rangeStart = Math.floor(utcMidnight / 1000) + tzOffsetMinutes * 60;
-  return { rangeStart, rangeEnd: rangeStart + DAY_SECONDS };
-}
-
-/**
- * `POST /bookings/:id/reschedule`: moves the caller's own locked booking to
- * another open slot of the same shop, inside the booking's free-cancellation
- * window. Only `slot_id` and `cancel_deadline` are written -- the escrow
- * contract id, deposit amounts, client and provider are untouched, so the
- * deposit keeps sitting in the same contract and no second escrow is
- * created. The old slot simply stops being booked (it becomes available);
- * the new slot becomes this booking's slot.
- *
- * The target is looked up by this booking's own `provider_profile_id`, so a
- * different shop's slot can never match, and both slots share the one
- * `sessionLengthMinutes` that belongs to that shop -- the duration is
- * therefore the same by construction. A slot taken between the caller's
- * click and this write makes the atomic DB move return `false`, which is
- * surfaced as {@link SlotUnavailableError}; nothing is overwritten.
- */
-export async function rescheduleLockedBooking(
-  db: Db,
-  bookingId: string,
-  walletAddress: string,
-  newSlotStartsAt: number,
-  now: number = Math.floor(Date.now() / 1000),
-): Promise<BookingView> {
-  const booking = await getBookingForClient(db, bookingId, walletAddress);
-  if (booking.escrowState !== "locked") {
-    throw new BookingEscrowStateError("Only a booking with a locked deposit can move to another time.");
-  }
-  if (now >= booking.cancelDeadline) {
-    throw new BookingOutsideCancellationWindowError();
-  }
-  if (!booking.slotId) {
-    throw new SlotUnavailableError("This booking has no slot to move from.");
-  }
-  if (!Number.isInteger(newSlotStartsAt)) {
-    throw new SlotUnavailableError("Pick a valid slot start time.");
-  }
-
-  const newSlot = await getSlotByProviderAndStart(db, booking.providerProfileId, newSlotStartsAt);
-  if (!newSlot || newSlot.withdrawnAt !== null || newSlot.startsAt <= now) {
-    throw new SlotUnavailableError("That time is no longer open.");
-  }
-  if (newSlot.id === booking.slotId) {
-    return getBookingView(db, bookingId, walletAddress);
-  }
-
-  const profile = await getProviderProfileById(db, booking.providerProfileId);
-  if (!profile) {
-    // Unreachable: `provider_profile_id` is a foreign key.
-    throw new SlotUnavailableError("That shop no longer has a profile.");
-  }
-  const newCancelDeadline = newSlot.startsAt - profile.cancellationWindowHours * 3600;
-
-  const moved = await rescheduleBookingSlot(db, bookingId, booking.slotId, newSlot.id, newCancelDeadline, now);
-  if (!moved) {
-    throw new SlotUnavailableError("That time was taken just now. Pick another open time.");
-  }
-  return getBookingView(db, bookingId, walletAddress);
-}
-
-/**
- * `POST /me/provider/availability/close-date`: resolves the caller's own
- * provider profile, releases the date's active unpaid holds (recording
- * `shop-closed-date` on them so their clients see why), then removes that
- * date's future open slots. Other dates are untouched. Idempotent: closing
- * an already-closed or hold-free date succeeds and reports zero releases.
- */
-export async function closeProviderDate(
-  db: Db,
-  walletAddress: string,
-  input: CloseProviderDateInput,
-  now: number = Math.floor(Date.now() / 1000),
-): Promise<CloseProviderDateView> {
-  const profile = await getProviderProfileByWallet(db, walletAddress);
-  if (!profile) {
-    throw new NotAProviderError();
-  }
-  const { rangeStart, rangeEnd } = localDateRange(input.date, input.tzOffsetMinutes ?? 0);
-
-  const release = await releaseUnpaidHoldsForProviderDate(db, profile.id, rangeStart, rangeEnd, now);
-  const closedSlotCount = await closeSlotsInRange(db, profile.id, rangeStart, rangeEnd, now);
-
-  return {
-    date: input.date,
-    rangeStart,
-    rangeEnd,
-    releasedHoldCount: release.released.length,
-    releasedBookingIds: release.released.map((booking) => booking.bookingId),
-    closedSlotCount,
-    needsResolution: release.needsResolution.map((booking) => ({
-      bookingId: booking.bookingId,
-      slotStartsAt: booking.slotStartsAt,
-    })),
-  };
-}
 
 // ---------------------------------------------------------------------------
-// One-off closed dates and the post-lock appointment buffer.
+// Weekly availability range validation (Issue #52)
 // ---------------------------------------------------------------------------
-
-export class InvalidClosedDateError extends Error {
-  readonly details: Record<string, string>;
-  constructor(date: unknown) {
-    super("Use a calendar date in YYYY-MM-DD form.");
-    this.name = "InvalidClosedDateError";
-    this.details = { date: `Invalid date "${String(date)}": use YYYY-MM-DD.` };
-  }
-}
-
-export class ClosedDateBookingError extends Error {
-  /** The booking the panel names in its error message. */
-  readonly bookingId: string;
-  readonly slotStartsAt: number;
-  readonly escrowState: string;
-  constructor(booking: { bookingId: string; slotStartsAt: number; escrowState: string }) {
-    super(`This date has a locked booking (${booking.bookingId}). It can't be closed.`);
-    this.name = "ClosedDateBookingError";
-    this.bookingId = booking.bookingId;
-    this.slotStartsAt = booking.slotStartsAt;
-    this.escrowState = booking.escrowState;
-  }
-}
-
-async function ownProviderId(db: Db, walletAddress: string): Promise<string> {
-  const profile = await getProviderProfileByWallet(db, walletAddress);
-  if (!profile) {
-    throw new NotAProviderError();
-  }
-  return profile.id;
-}
-
 /**
- * Closes one UTC calendar date for the caller's own shop. Duplicate closes
- * are a no-op (the insert is `ON CONFLICT DO NOTHING`). Returns the full,
- * sorted list of the shop's closed dates, including this one.
+ * Issue #52: Weekly availability range management and validation.
+ * Providers can define recurring weekly availability ranges (e.g., "Monday 09:00-12:00")
+ * that are validated for overlaps before saving.
  */
-export async function closeDate(
-  db: Db,
-  walletAddress: string,
-  date: unknown,
-  now: number = Date.now(),
-): Promise<string[]> {
-  if (!isValidClosedDate(date)) {
-    throw new InvalidClosedDateError(date);
-  }
-  const providerProfileId = await ownProviderId(db, walletAddress);
-  // A retry of an already-closed date changes nothing at all -- not even an
-  // error about a booking that locked after the closure was first made.
-  if (await isDateClosed(db, providerProfileId, date)) {
-    return listClosedDates(db, providerProfileId);
-  }
-  const locked = await listLockedBookingsOnDate(db, providerProfileId, date);
-  if (locked.length > 0) {
-    // Name a concrete booking so the panel can point at it -- closing the
-    // date would be a destructive act against a real appointment.
-    throw new ClosedDateBookingError(locked[0]!);
-  }
-  await insertClosedDate(db, providerProfileId, date, now);
-  return listClosedDates(db, providerProfileId);
-}
-
-/** Alias named for the shop-facing wording. */
-export const closeAvailabilityDate = closeDate;
-
-/** Removes a closure. Removing a date that was never closed is a no-op. */
-export async function reopenDate(db: Db, walletAddress: string, date: unknown): Promise<string[]> {
-  if (!isValidClosedDate(date)) {
-    throw new InvalidClosedDateError(date);
-  }
-  const providerProfileId = await ownProviderId(db, walletAddress);
-  await deleteClosedDate(db, providerProfileId, date);
-  return listClosedDates(db, providerProfileId);
-}
-
-export const reopenProviderDate = reopenDate;
-export const openDate = reopenDate;
-/** Panel wording: a closed date is a blocked date, not a deleted slot. */
-export const blockDate = closeDate;
-export const unblockDate = reopenDate;
-export const setDateClosed = closeDate;
-
-/** Every closed UTC date for the caller's shop, ascending. */
-export async function listClosedDatesForWallet(db: Db, walletAddress: string): Promise<string[]> {
-  const providerProfileId = await ownProviderId(db, walletAddress);
-  return listClosedDates(db, providerProfileId);
-}
-
-/** True when `slotStartsAt` falls in the half-open window
- * `[sessionEnd, sessionEnd + buffer)` after a locked booking that started
- * at `lockedStartsAt`. A buffer of zero never blocks (adjacent stays). */
-export function isSlotInsideBufferAfterLocked(
-  slotStartsAt: number,
-  lockedStartsAt: number,
-  sessionLengthMinutes: number,
-  bufferMinutes: number,
-): boolean {
-  if (bufferMinutes <= 0) {
-    return false;
-  }
-  const sessionEnd = lockedStartsAt + sessionLengthMinutes * 60;
-  const bufferEnd = sessionEnd + bufferMinutes * 60;
-  return slotStartsAt >= sessionEnd && slotStartsAt < bufferEnd;
-}
-
-/** Drops every start time that sits inside the post-session buffer of any
- * locked booking. Locked starts from other shops are never passed in --
- * callers scope them to one provider. */
-export function filterSlotsOutsideAppointmentBuffer(
-  slotStarts: readonly number[],
-  lockedStarts: readonly number[],
-  sessionLengthMinutes: number,
-  bufferMinutes: number,
-): number[] {
-  if (bufferMinutes <= 0 || lockedStarts.length === 0) {
-    return [...slotStarts];
-  }
-  return slotStarts.filter(
-    (slotStartsAt) =>
-      !lockedStarts.some((lockedStartsAt) =>
-        isSlotInsideBufferAfterLocked(slotStartsAt, lockedStartsAt, sessionLengthMinutes, bufferMinutes),
-      ),
-  );
-}
-
-/** UTC epoch seconds for every slot this shop currently has in `locked`
- * escrow -- the only bookings the buffer cares about (holds do not count). */
-export async function listLockedBookingStarts(db: Db, providerProfileId: string): Promise<number[]> {
-  const rows = await db
-    .select({ startsAt: availabilitySlots.startsAt })
-    .from(bookings)
-    .innerJoin(availabilitySlots, eq(bookings.slotId, availabilitySlots.id))
-    .where(and(eq(bookings.providerProfileId, providerProfileId), eq(bookings.escrowState, "locked")));
-  return rows.map((row) => row.startsAt);
-}
-
-export interface OfferedSlotsOptions extends ListFutureSlotsOptions {
-  sessionLengthMinutes: number;
-  bufferMinutes: number;
-}
-
-/** Open future slots for one shop, minus any start that lands inside the
- * buffer after a locked booking on that same shop. */
-export async function listOfferedSlots(db: Db, providerProfileId: string, options: OfferedSlotsOptions): Promise<number[]> {
-  const open = await listOpenFutureSlots(db, providerProfileId, {
-    now: options.now,
-    withinSeconds: options.withinSeconds,
-  });
-  if (options.bufferMinutes <= 0) {
-    return open.map((slot) => slot.startsAt);
-  }
-  const lockedStarts = await listLockedBookingStarts(db, providerProfileId);
-  return filterSlotsOutsideAppointmentBuffer(
-    open.map((slot) => slot.startsAt),
-    lockedStarts,
-    options.sessionLengthMinutes,
-    options.bufferMinutes,
-  );
-}
-
-/** Same-day open slots for `SLOT_TAKEN`, with the appointment buffer applied. */
-export async function listOfferedSlotsInRange(
-  db: Db,
-  providerProfileId: string,
-  rangeStart: number,
-  rangeEnd: number,
-  sessionLengthMinutes: number,
-  bufferMinutes: number,
-  now: number = Math.floor(Date.now() / 1000),
-): Promise<number[]> {
-  const open = await listOpenSlotsInRange(db, providerProfileId, rangeStart, rangeEnd, now);
-  if (bufferMinutes <= 0) {
-    return open;
-  }
-  const lockedStarts = await listLockedBookingStarts(db, providerProfileId);
-  return filterSlotsOutsideAppointmentBuffer(open, lockedStarts, sessionLengthMinutes, bufferMinutes);
-}
-
-export interface ProviderBufferProfile {
-  id: string;
-  sessionLengthMinutes: number;
-  bufferMinutes: number;
-}
-
-/** Earliest offered starts per provider (Discover cards), buffer-aware.
- * Providers with buffer 0 reuse the batch open-slot query; others re-list
- * and filter so a buffered gap never consumes a card's three-slot budget. */
-export async function listEarliestOfferedSlotsByProvider(
-  db: Db,
-  profiles: readonly ProviderBufferProfile[],
-  now: number,
-  limit: number,
-): Promise<Map<string, number[]>> {
-  const result = await listEarliestFutureSlotsByProvider(
-    db,
-    profiles.map((profile) => profile.id),
-    { now, limit },
-  );
-
-  for (const profile of profiles) {
-    if (profile.bufferMinutes <= 0) {
-      continue;
-    }
-    const offered = await listOfferedSlots(db, profile.id, {
-      now,
-      sessionLengthMinutes: profile.sessionLengthMinutes,
-      bufferMinutes: profile.bufferMinutes,
-    });
-    result.set(profile.id, offered.slice(0, limit));
-  }
-
-  return result;
-}
-
-// ---------------------------------------------------------------------------
-// Issue #52: weekly range overlap validation.
-// ---------------------------------------------------------------------------
 
 export interface WeeklyTimeRange {
   /** 0=Sunday, 1=Monday, ..., 6=Saturday */
@@ -479,7 +91,7 @@ function rangesOverlap(range1: WeeklyTimeRange, range2: WeeklyTimeRange): boolea
   
   // Two ranges overlap if one starts before the other ends AND the other starts before the first ends
   // Since touching is considered an overlap, we use <= instead of <
-  return range1.startMinutes < range2.endMinutes && range2.startMinutes < range1.endMinutes;
+  return range1.startMinutes <= range2.endMinutes && range2.startMinutes <= range1.endMinutes;
 }
 
 /**
@@ -544,10 +156,19 @@ export class WeeklyRangeOverlapError extends Error {
   }
 }
 
+
 // ---------------------------------------------------------------------------
-// Issue #65: a break cut out of one day's hours (pure helpers;
-// `services/profile.ts` owns the writes).
+// Break windows inside working hours (Issue #65)
 // ---------------------------------------------------------------------------
+/**
+ * Issue #65: a break cut out of one day's hours.
+ *
+ * A weekday's working hours are a continuous range; a break is a
+ * `[startMinute, endMinute)` window inside that range, named in the shop's
+ * own wall clock. Slots are not offered during it; the hours before and
+ * after stay bookable. Everything here is pure -- `services/profile.ts`
+ * owns the database writes.
+ */
 
 export interface ProviderBreak {
   /** `0` = Sunday .. `6` = Saturday, in the shop's timezone. */
@@ -699,4 +320,464 @@ export function filterSlotsOutsideBreaks(
     return slots;
   }
   return slots.filter((startsAt) => !isSlotInsideBreak(startsAt, timeZone, breaks));
+}
+
+// ---------------------------------------------------------------------------
+// One-off date closures
+// ---------------------------------------------------------------------------
+/**
+ * One-off availability closures.
+ *
+ * A provider's repeating slot pattern is a valuable thing to keep: a single
+ * day off must not mean deleting that day's slots and rebuilding them next
+ * week. This service therefore closes a *calendar date* as an overlay. The
+ * slots stay exactly where they are; every client-facing slot read hides the
+ * closed day's slots, and removing the closure reveals them again.
+ *
+ * Nothing here touches bookings. A date that already carries a locked
+ * booking is refused outright (with the booking's id, so the panel can name
+ * it) rather than silently cancelling anyone's appointment.
+ */
+
+
+export class InvalidClosedDateError extends Error {
+  readonly details: Record<string, string>;
+  constructor(date: unknown) {
+    super("Use a calendar date in YYYY-MM-DD form.");
+    this.name = "InvalidClosedDateError";
+    this.details = { date: `Invalid date "${String(date)}": use YYYY-MM-DD.` };
+  }
+}
+
+export class ClosedDateBookingError extends Error {
+  /** The booking the panel names in its error message. */
+  readonly bookingId: string;
+  readonly slotStartsAt: number;
+  readonly escrowState: string;
+  constructor(booking: { bookingId: string; slotStartsAt: number; escrowState: string }) {
+    super(`This date has a locked booking (${booking.bookingId}). It can't be closed.`);
+    this.name = "ClosedDateBookingError";
+    this.bookingId = booking.bookingId;
+    this.slotStartsAt = booking.slotStartsAt;
+    this.escrowState = booking.escrowState;
+  }
+}
+
+async function ownProviderId(db: Db, walletAddress: string): Promise<string> {
+  const profile = await getProviderProfileByWallet(db, walletAddress);
+  if (!profile) {
+    throw new NotAProviderError();
+  }
+  return profile.id;
+}
+
+/**
+ * Closes one UTC calendar date for the caller's own shop. Duplicate closes
+ * are a no-op (the insert is `ON CONFLICT DO NOTHING`). Returns the full,
+ * sorted list of the shop's closed dates, including this one.
+ */
+export async function closeDate(
+  db: Db,
+  walletAddress: string,
+  date: unknown,
+  now: number = Date.now(),
+): Promise<string[]> {
+  if (!isValidClosedDate(date)) {
+    throw new InvalidClosedDateError(date);
+  }
+  const providerProfileId = await ownProviderId(db, walletAddress);
+  // A retry of an already-closed date changes nothing at all -- not even an
+  // error about a booking that locked after the closure was first made.
+  if (await isDateClosed(db, providerProfileId, date)) {
+    return listClosedDates(db, providerProfileId);
+  }
+  const locked = await listLockedBookingsOnDate(db, providerProfileId, date);
+  if (locked.length > 0) {
+    // Name a concrete booking so the panel can point at it -- closing the
+    // date would be a destructive act against a real appointment.
+    throw new ClosedDateBookingError(locked[0]!);
+  }
+  await insertClosedDate(db, providerProfileId, date, now);
+  return listClosedDates(db, providerProfileId);
+}
+
+/** Alias named for the shop-facing wording. */
+export const closeAvailabilityDate = closeDate;
+
+/** Removes a closure. Removing a date that was never closed is a no-op. */
+export async function reopenDate(db: Db, walletAddress: string, date: unknown): Promise<string[]> {
+  if (!isValidClosedDate(date)) {
+    throw new InvalidClosedDateError(date);
+  }
+  const providerProfileId = await ownProviderId(db, walletAddress);
+  await deleteClosedDate(db, providerProfileId, date);
+  return listClosedDates(db, providerProfileId);
+}
+
+export const reopenProviderDate = reopenDate;
+export const openDate = reopenDate;
+/** Panel wording: a closed date is a blocked date, not a deleted slot. */
+export const blockDate = closeDate;
+export const unblockDate = reopenDate;
+export const setDateClosed = closeDate;
+
+/** Every closed UTC date for the caller's shop, ascending. */
+export async function listClosedDatesForWallet(db: Db, walletAddress: string): Promise<string[]> {
+  const providerProfileId = await ownProviderId(db, walletAddress);
+  return listClosedDates(db, providerProfileId);
+}
+
+// ---------------------------------------------------------------------------
+// Appointment buffers
+// ---------------------------------------------------------------------------
+/**
+ * Appointment buffer: after a locked booking ends, keep `bufferMinutes`
+ * free before another slot of the same shop is offered. Weekly hours and
+ * existing locked bookings are never rewritten here -- this module only
+ * filters what clients are shown (and what `holdSlot` may claim).
+ */
+
+
+/** True when `slotStartsAt` falls in the half-open window
+ * `[sessionEnd, sessionEnd + buffer)` after a locked booking that started
+ * at `lockedStartsAt`. A buffer of zero never blocks (adjacent stays). */
+export function isSlotInsideBufferAfterLocked(
+  slotStartsAt: number,
+  lockedStartsAt: number,
+  sessionLengthMinutes: number,
+  bufferMinutes: number,
+): boolean {
+  if (bufferMinutes <= 0) {
+    return false;
+  }
+  const sessionEnd = lockedStartsAt + sessionLengthMinutes * 60;
+  const bufferEnd = sessionEnd + bufferMinutes * 60;
+  return slotStartsAt >= sessionEnd && slotStartsAt < bufferEnd;
+}
+
+/** Drops every start time that sits inside the post-session buffer of any
+ * locked booking. Locked starts from other shops are never passed in --
+ * callers scope them to one provider. */
+export function filterSlotsOutsideAppointmentBuffer(
+  slotStarts: readonly number[],
+  lockedStarts: readonly number[],
+  sessionLengthMinutes: number,
+  bufferMinutes: number,
+): number[] {
+  if (bufferMinutes <= 0 || lockedStarts.length === 0) {
+    return [...slotStarts];
+  }
+  return slotStarts.filter(
+    (slotStartsAt) =>
+      !lockedStarts.some((lockedStartsAt) =>
+        isSlotInsideBufferAfterLocked(slotStartsAt, lockedStartsAt, sessionLengthMinutes, bufferMinutes),
+      ),
+  );
+}
+
+/** UTC epoch seconds for every slot this shop currently has in `locked`
+ * escrow -- the only bookings the buffer cares about (holds do not count). */
+export async function listLockedBookingStarts(db: Db, providerProfileId: string): Promise<number[]> {
+  const rows = await db
+    .select({ startsAt: availabilitySlots.startsAt })
+    .from(bookings)
+    .innerJoin(availabilitySlots, eq(bookings.slotId, availabilitySlots.id))
+    .where(and(eq(bookings.providerProfileId, providerProfileId), eq(bookings.escrowState, "locked")));
+  return rows.map((row) => row.startsAt);
+}
+
+export interface OfferedSlotsOptions extends ListFutureSlotsOptions {
+  sessionLengthMinutes: number;
+  bufferMinutes: number;
+}
+
+/** Open future slots for one shop, minus any start that lands inside the
+ * buffer after a locked booking on that same shop. */
+export async function listOfferedSlots(db: Db, providerProfileId: string, options: OfferedSlotsOptions): Promise<number[]> {
+  const open = await listOpenFutureSlots(db, providerProfileId, {
+    now: options.now,
+    withinSeconds: options.withinSeconds,
+  });
+  if (options.bufferMinutes <= 0) {
+    return open.map((slot) => slot.startsAt);
+  }
+  const lockedStarts = await listLockedBookingStarts(db, providerProfileId);
+  return filterSlotsOutsideAppointmentBuffer(
+    open.map((slot) => slot.startsAt),
+    lockedStarts,
+    options.sessionLengthMinutes,
+    options.bufferMinutes,
+  );
+}
+
+/** Same-day open slots for `SLOT_TAKEN`, with the appointment buffer applied. */
+export async function listOfferedSlotsInRange(
+  db: Db,
+  providerProfileId: string,
+  rangeStart: number,
+  rangeEnd: number,
+  sessionLengthMinutes: number,
+  bufferMinutes: number,
+  now: number = Math.floor(Date.now() / 1000),
+): Promise<number[]> {
+  const open = await listOpenSlotsInRange(db, providerProfileId, rangeStart, rangeEnd, now);
+  if (bufferMinutes <= 0) {
+    return open;
+  }
+  const lockedStarts = await listLockedBookingStarts(db, providerProfileId);
+  return filterSlotsOutsideAppointmentBuffer(open, lockedStarts, sessionLengthMinutes, bufferMinutes);
+}
+
+export interface ProviderBufferProfile {
+  id: string;
+  sessionLengthMinutes: number;
+  bufferMinutes: number;
+}
+
+/** Earliest offered starts per provider (Discover cards), buffer-aware.
+ * Providers with buffer 0 reuse the batch open-slot query; others re-list
+ * and filter so a buffered gap never consumes a card's three-slot budget. */
+export async function listEarliestOfferedSlotsByProvider(
+  db: Db,
+  profiles: readonly ProviderBufferProfile[],
+  now: number,
+  limit: number,
+): Promise<Map<string, number[]>> {
+  const result = await listEarliestFutureSlotsByProvider(
+    db,
+    profiles.map((profile) => profile.id),
+    { now, limit },
+  );
+
+  for (const profile of profiles) {
+    if (profile.bufferMinutes <= 0) {
+      continue;
+    }
+    const offered = await listOfferedSlots(db, profile.id, {
+      now,
+      sessionLengthMinutes: profile.sessionLengthMinutes,
+      bufferMinutes: profile.bufferMinutes,
+    });
+    result.set(profile.id, offered.slice(0, limit));
+  }
+
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Rescheduling & Date Closure Resolution
+// ---------------------------------------------------------------------------
+/**
+ * Closing a whole date (this issue's own slice of availability): a shop
+ * that will not work on a given day must not leave a client's unpaid hold
+ * sitting on that day's slot until its ten-minute clock runs out.
+ *
+ * "Closing a date" here means removing that date's concrete future slots
+ * (this build has no recurring weekly rule to preserve -- every other date
+ * is left exactly as it was) and releasing every still-active, unpaid hold
+ * whose slot starts on it. A booking that already has a funded escrow is
+ * never touched: the response names it in `needsResolution`, which the
+ * provider panel shows with a link to Bookings. Storage for a *blocked*
+ * date as its own row is explicitly out of scope for this issue.
+ *
+ * No SQL lives here -- the two writes are `db/bookings.ts`'s
+ * `releaseUnpaidHoldsForProviderDate` and `db/availabilitySlots.ts`'s
+ * `closeSlotsInRange`.
+ */
+
+const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+const DAY_SECONDS = 24 * 60 * 60;
+/** Longest holiday a single close action may cover, inclusive. */
+export const MAX_CLOSE_RANGE_DAYS = 31;
+/** `Date#getTimezoneOffset`'s own documented range, in minutes. */
+const MIN_TZ_OFFSET_MINUTES = -14 * 60;
+const MAX_TZ_OFFSET_MINUTES = 14 * 60;
+
+/** A locked booking can only move while its own free-cancellation window
+ * (the existing `cancel_deadline`) is still open. */
+export class BookingOutsideCancellationWindowError extends Error {
+  constructor(message = "This booking is past its free-cancellation window and can no longer move.") {
+    super(message);
+    this.name = "BookingOutsideCancellationWindowError";
+  }
+}
+
+export class InvalidCloseDateError extends Error {
+  readonly details: Record<string, string>;
+  constructor(details: Record<string, string>) {
+    super(details.endDate ?? "Pick a valid date to close.");
+    this.name = "InvalidCloseDateError";
+    this.details = details;
+  }
+}
+
+export interface CloseProviderDateInput {
+  /** Local calendar date, `YYYY-MM-DD` -- the first day closed. */
+  date: string;
+  /** Optional last day closed, inclusive, `YYYY-MM-DD`. Omitted means only
+   * `date`. At most {@link MAX_CLOSE_RANGE_DAYS} days in all. */
+  endDate?: string;
+  /** `new Date().getTimezoneOffset()` from the caller's browser -- the same
+   * signed-minutes convention `POST /bookings/hold` already uses. Omitted
+   * means UTC. */
+  tzOffsetMinutes?: number;
+}
+
+export interface CloseProviderDateView {
+  date: string;
+  endDate: string;
+  /** Number of calendar dates closed (1 for a single date). */
+  dayCount: number;
+  /** UTC epoch seconds of the local day's start/end, echoed so a caller can
+   * check exactly which window was closed. */
+  rangeStart: number;
+  rangeEnd: number;
+  releasedHoldCount: number;
+  releasedBookingIds: string[];
+  /** Future open slots removed from this date's availability. */
+  closedSlotCount: number;
+  /** Funded bookings left alone -- the shop resolves these from Bookings. */
+  needsResolution: Array<{ bookingId: string; slotStartsAt: number }>;
+}
+
+/**
+ * Turns a local `YYYY-MM-DD` plus the browser's offset into the UTC epoch
+ * window`[start, end)`. Offset sign matches `getTimezoneOffset`: it is UTC
+ * minus local, so local midnight is `Date.UTC(...) + offset * 60_000`.
+ * Throws {@link InvalidCloseDateError} for a malformed or impossible date,
+ * or a non-integer/out-of-range offset -- never a raw `Date` NaN.
+ */
+export function localDateRange(
+  date: string,
+  tzOffsetMinutes = 0,
+): { rangeStart: number; rangeEnd: number } {
+  const match = DATE_PATTERN.exec(date);
+  if (!match) {
+    throw new InvalidCloseDateError({ date: "Use a calendar date in YYYY-MM-DD form." });
+  }
+  if (
+    !Number.isInteger(tzOffsetMinutes) ||
+    tzOffsetMinutes < MIN_TZ_OFFSET_MINUTES ||
+    tzOffsetMinutes > MAX_TZ_OFFSET_MINUTES
+  ) {
+    throw new InvalidCloseDateError({ tzOffsetMinutes: "Timezone offset must be whole minutes between -840 and 840." });
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const utcMidnight = Date.UTC(year, month - 1, day);
+  const check = new Date(utcMidnight);
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
+    throw new InvalidCloseDateError({ date: "That date does not exist." });
+  }
+  const rangeStart = Math.floor(utcMidnight / 1000) + tzOffsetMinutes * 60;
+  return { rangeStart, rangeEnd: rangeStart + DAY_SECONDS };
+}
+
+/**
+ * `POST /bookings/:id/reschedule`: moves the caller's own locked booking to
+ * another open slot of the same shop, inside the booking's free-cancellation
+ * window. Only `slot_id` and `cancel_deadline` are written -- the escrow
+ * contract id, deposit amounts, client and provider are untouched, so the
+ * deposit keeps sitting in the same contract and no second escrow is
+ * created. The old slot simply stops being booked (it becomes available);
+ * the new slot becomes this booking's slot.
+ *
+ * The target is looked up by this booking's own `provider_profile_id`, so a
+ * different shop's slot can never match, and both slots share the one
+ * `sessionLengthMinutes` that belongs to that shop -- the duration is
+ * therefore the same by construction. A slot taken between the caller's
+ * click and this write makes the atomic DB move return `false`, which is
+ * surfaced as {@link SlotUnavailableError}; nothing is overwritten.
+ */
+export async function rescheduleLockedBooking(
+  db: Db,
+  bookingId: string,
+  walletAddress: string,
+  newSlotStartsAt: number,
+  now: number = Math.floor(Date.now() / 1000),
+): Promise<BookingView> {
+  const booking = await getBookingForClient(db, bookingId, walletAddress);
+  if (booking.escrowState !== "locked") {
+    throw new BookingEscrowStateError("Only a booking with a locked deposit can move to another time.");
+  }
+  if (now >= booking.cancelDeadline) {
+    throw new BookingOutsideCancellationWindowError();
+  }
+  if (!booking.slotId) {
+    throw new SlotUnavailableError("This booking has no slot to move from.");
+  }
+  if (!Number.isInteger(newSlotStartsAt)) {
+    throw new SlotUnavailableError("Pick a valid slot start time.");
+  }
+
+  const newSlot = await getSlotByProviderAndStart(db, booking.providerProfileId, newSlotStartsAt);
+  if (!newSlot || newSlot.withdrawnAt !== null || newSlot.startsAt <= now) {
+    throw new SlotUnavailableError("That time is no longer open.");
+  }
+  if (newSlot.id === booking.slotId) {
+    return getBookingView(db, bookingId, walletAddress);
+  }
+
+  const profile = await getProviderProfileById(db, booking.providerProfileId);
+  if (!profile) {
+    // Unreachable: `provider_profile_id` is a foreign key.
+    throw new SlotUnavailableError("That shop no longer has a profile.");
+  }
+  const newCancelDeadline = newSlot.startsAt - profile.cancellationWindowHours * 3600;
+
+  const moved = await rescheduleBookingSlot(db, bookingId, booking.slotId, newSlot.id, newCancelDeadline, now);
+  if (!moved) {
+    throw new SlotUnavailableError("That time was taken just now. Pick another open time.");
+  }
+  return getBookingView(db, bookingId, walletAddress);
+}
+
+/**
+ * `POST /me/provider/availability/close-date`: resolves the caller's own
+ * provider profile and closes one date, or every date from `date` through
+ * `endDate` inclusive (at most 31). Releases those dates' active unpaid holds (recording
+ * `shop-closed-date` on them so their clients see why), then removes that
+ * date's future open slots. Other dates are untouched. Idempotent: closing
+ * an already-closed or hold-free date succeeds and reports zero releases.
+ */
+export async function closeProviderDate(
+  db: Db,
+  walletAddress: string,
+  input: CloseProviderDateInput,
+  now: number = Math.floor(Date.now() / 1000),
+): Promise<CloseProviderDateView> {
+  const profile = await getProviderProfileByWallet(db, walletAddress);
+  if (!profile) {
+    throw new NotAProviderError();
+  }
+  const tzOffset = input.tzOffsetMinutes ?? 0;
+  const endDate = input.endDate && input.endDate !== "" ? input.endDate : input.date;
+  const { rangeStart } = localDateRange(input.date, tzOffset);
+  const { rangeEnd } = localDateRange(endDate, tzOffset);
+  if (rangeEnd <= rangeStart) {
+    throw new InvalidCloseDateError({ endDate: "The end date cannot be before the start date." });
+  }
+  const dayCount = Math.round((rangeEnd - rangeStart) / DAY_SECONDS);
+  if (dayCount > MAX_CLOSE_RANGE_DAYS) {
+    throw new InvalidCloseDateError({ endDate: `Close at most ${MAX_CLOSE_RANGE_DAYS} days at once.` });
+  }
+
+  const release = await releaseUnpaidHoldsForProviderDate(db, profile.id, rangeStart, rangeEnd, now);
+  const closedSlotCount = await closeSlotsInRange(db, profile.id, rangeStart, rangeEnd, now);
+
+  return {
+    date: input.date,
+    endDate,
+    dayCount,
+    rangeStart,
+    rangeEnd,
+    releasedHoldCount: release.released.length,
+    releasedBookingIds: release.released.map((booking) => booking.bookingId),
+    closedSlotCount,
+    needsResolution: release.needsResolution.map((booking) => ({
+      bookingId: booking.bookingId,
+      slotStartsAt: booking.slotStartsAt,
+    })),
+  };
 }
