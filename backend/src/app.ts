@@ -229,7 +229,6 @@ import {
   submitShopReport,
 } from "./services/shopReports.js";
 import {
-  DepositAlreadyLandedError,
   InPersonBalanceCorrectionError,
   IntakeAnswersIncompleteError,
   IntakeAnswersLockedError,
@@ -237,11 +236,6 @@ import {
   updateIntakeAnswers,
 } from "./services/booking.js";
 import { InvalidIntakeAnswersError } from "./services/intake.js";
-import { InvalidSuspensionReasonError, suggestProvidersForEmptySearch, suspendProviderProfile, unsuspendProviderProfile } from "./services/profile.js";
-import { UsdcTrustlineMissingError } from "./anchor/errors.js";
-import { getProviderProfileById } from "./db/providerProfiles.js";
-import { getSlotById } from "./db/availabilitySlots.js";
-import { listAdminDecisionAudit } from "./db/adminDecisionAudit.js";
 import { previewApplicationDeposit } from "./services/providerApplications.js";
 
 export interface Variables {

@@ -129,9 +129,6 @@ import {
 import { PaymentUnavailableError } from "../payments/errors.js";
 import type { Db } from "../db/client.js";
 import { BALANCE_STATES, type BalanceState, type DisputeOpenerRole, type DisputeOutcome, type DisputeReason } from "../db/schema.js";
-import { insertAdminDecisionAuditSync } from "../db/adminDecisionAudit.js";
-import { listContractDeployments, recordContractDeployment } from "../db/escrowContractDeployments.js";
-import { recordEscrowEventForBothParties } from "../db/escrowEvents.js";
 
 /** Pactly's only supported asset for now (PRD): the deposit's trustline
  * symbol every `lockDeposit` deploy names. Not yet a per-booking or
