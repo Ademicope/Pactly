@@ -161,6 +161,7 @@ import {
   parseExportRange,
 } from "./services/bookingsExport.js";
 import { config } from "./config.js";
+import { applyRateLimits, type RateLimitSettings } from "./http/rateLimit.js";
 import { DISPUTE_OUTCOMES, type DisputeOutcome, type DisputeReason } from "./db/schema.js";
 import {
   claimEscrowReconcileSync,
@@ -400,6 +401,10 @@ export interface CreateAppOptions {
    * so a test exercising the lock and provider-approval routes never
    * reaches a real Horizon endpoint. */
   usdcTrustlineDeps?: UsdcTrustlineDeps;
+  /** Overrides any part of the per-IP rate limits -- defaults come from
+   * `config` and share one process-wide store. A test passes its own
+   * `store`/`now` so counts never leak between tests. */
+  rateLimit?: Partial<RateLimitSettings>;
 }
 
 export function createApp(db: Db, options: CreateAppOptions = {}): App {
@@ -449,6 +454,16 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   app.onError((error, c) => {
     console.error("[app] unhandled error", error);
     return c.json({ code: "internal_error", message: "Something went wrong. Please try again." }, 500);
+  });
+
+  // Per-IP limits on discovery reads and booking routes (429 + Retry-After,
+  // same `{code, message}` envelope). Registered before every route so it
+  // runs ahead of `requirePactlyAuth`. `/health` is not covered.
+  applyRateLimits(app, {
+    discovery: { max: config.rateLimitDiscoveryMax, windowSeconds: config.rateLimitWindowSeconds },
+    booking: { max: config.rateLimitBookingMax, windowSeconds: config.rateLimitWindowSeconds },
+    trustProxy: config.trustProxy,
+    ...options.rateLimit,
   });
 
   app.get("/health", (c) => c.json({ status: "ok" }));
